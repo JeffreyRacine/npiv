@@ -1,0 +1,8 @@
+^\.jss$
+^vignettes$
+^npivver$
+^mknpivpkg\.sh$
+^README\.Rmd$
+^R/\.Rhistory$
+^jss$
+^\.github$

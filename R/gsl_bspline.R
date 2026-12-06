@@ -118,56 +118,11 @@ bs.des     <- function(x,
                        knots=NULL,
                        ...) {
 
-    x <- as.vector(x)
-    n <- length(x)
-    deriv <- as.vector(deriv)
-
-    if(!is.null(x.min)&!is.null(x.max)) if(x.min >= x.max) stop(" x.min must be less than x.max")
-    if(is.null(x.min)) x.min <- min(x)
-    if(is.null(x.max)) x.max <- max(x)
-
-    ## 0 == don't use user supplied knots, 1 = use
-
-    knots.int <- ifelse(is.null(knots), 0, 1)
-
-    ncol <- nbreak+degree-1;
-
-    if(all(deriv==0)) {
-
-        myout <- .C("gsl_bspline",
-                    as.double(x),
-                    as.integer(n),
-                    as.integer(degree),
-                    as.integer(nbreak),
-                    as.double(x.min),
-                    as.double(x.max),
-                    as.double(knots),
-                    as.integer(knots.int),
-                    Bx = double(n*ncol),
-                    PACKAGE="npiv" )
-
-    } else {
-
-        myout <- .C("gsl_bspline_deriv",
-                    as.double(x),
-                    as.integer(n),
-                    as.integer(degree),
-                    as.integer(nbreak),
-                    as.integer(deriv),
-                    as.integer(max(deriv)), #for setting the size of memory
-                    as.double(x.min),
-                    as.double(x.max),
-                    as.double(knots),
-                    as.integer(knots.int),
-                    Bx = double(n*ncol),
-                    PACKAGE="npiv" )
-
-    }
-
-    B <- matrix(data=myout$Bx, nrow = n, ncol = ncol, byrow = TRUE)
-
-    return(B)
-
+    if (is.null(x.min)) x.min <- min(x)
+    if (is.null(x.max)) x.max <- max(x)
+    .Call("npiv_basis", as.double(x), as.integer(degree), as.integer(nbreak),
+          as.integer(deriv), as.double(x.min), as.double(x.max),
+          as.double(knots), PACKAGE = "npiv")
 }
 
 predict.gsl.bs <- function(object,

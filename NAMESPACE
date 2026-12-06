@@ -18,3 +18,9 @@ S3method(gsl.bs, default)
 S3method(predict, gsl.bs)
 
 S3method(plot, npiv)
+
+S3method(npiv_choose_J, formula)
+S3method(npiv_choose_J, default)
+S3method(print, npiv_selection)
+S3method(summary, npiv_selection)
+S3method(print, summary.npiv_selection)

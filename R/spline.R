@@ -90,24 +90,14 @@ prodspline <- function(x,
           ## too small, 1e-10 works.
           knots.vec <- knots.vec + seq(0,1e-10*(max(x[,i,drop=FALSE])-min(x[,i,drop=FALSE])),length=length(knots.vec))
         }
-        if((i==deriv.index)&&(deriv!=0)) {
-          tp[[j]] <- predict(gsl.bs(x[,i,drop=FALSE],
-                                    degree=K[i,1],
-                                    nbreak=(K[i,2]+1),
-                                    knots=knots.vec,
-                                    deriv=deriv,
-                                    x.min=if(is.null(x.min)){NULL}else{x.min[i]},
-                                    x.max=if(is.null(x.max)){NULL}else{x.max[i]},
-                                    intercept=gsl.intercept),newx=xeval[,i,drop=FALSE])
-        } else {
-          tp[[j]] <- predict(gsl.bs(x[,i,drop=FALSE],
-                                    degree=K[i,1],
-                                    nbreak=(K[i,2]+1),
-                                    knots=knots.vec,
-                                    x.min=if(is.null(x.min)){NULL}else{x.min[i]},
-                                    x.max=if(is.null(x.max)){NULL}else{x.max[i]},
-                                    intercept=gsl.intercept),newx=xeval[,i,drop=FALSE])
-        }
+        # Training bounds and knots determine the basis. Only evaluate
+        # at the requested sites, even when these are the training data.
+        tp[[j]] <- gsl.bs.default(xeval[, i], degree = K[i, 1],
+                                 nbreak = K[i, 2] + 1, knots = knots.vec,
+                                 deriv = if (i == deriv.index) deriv else 0,
+                                 x.min = if (is.null(x.min)) min(x[, i]) else x.min[i],
+                                 x.max = if (is.null(x.max)) max(x[, i]) else x.max[i],
+                                 intercept = gsl.intercept)
         j <- j+1
       }
     }

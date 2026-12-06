@@ -65,6 +65,7 @@ npiv.default <- function(Y,
   ## Add results to estimated object.
 
   est$call <- match.call()
+  est$call[[1L]] <- quote(npiv)
   est$ptm <- as.numeric(difftime(t1,t0,units="secs"))
   est$alpha=alpha
   est$basis=basis
@@ -85,48 +86,50 @@ npiv.default <- function(Y,
 
 }
 
-npiv.formula <- function(formula, data=NULL, newdata=NULL, subset=NULL, na.action="na.omit", call, ...){
+# Use one model frame so missing values and subsets affect all three parts
+# alike. Keep only structural terms for prediction, including fitted transforms.
+.npiv_frame <- function(formula, data, subset, na.action) {
+    f <- as.Formula(formula)
+    if (!identical(as.integer(length(f)), c(1L, 2L)))
+        stop("Use a formula of the form y ~ x | w")
+    mf <- eval(substitute(model.frame(f, data = data, subset = S,
+                                      na.action = na.action), list(S = subset)))
+    tx <- terms(f, lhs = 0, rhs = 1, data = data)
+    full <- attr(mf, "terms")
+    idx <- match(as.list(attr(tx, "variables")), as.list(attr(full, "variables")))
+    if (anyNA(idx)) stop("Cannot identify the structural terms")
+    attr(tx, "predvars") <- as.call(as.list(attr(full, "predvars"))[idx])
+    xm <- model.matrix(f, mf, rhs = 1)
+    wm <- model.matrix(f, mf, rhs = 2)
+    info <- list(terms = tx, levels = .getXlevels(tx, mf),
+                 contrasts = attr(xm, "contrasts"))
+    list(Y = model.response(mf), X = .npiv_columns(xm),
+         W = .npiv_columns(wm), info = info)
+}
 
-    mf <- match.call()
+.npiv_columns <- function(m) {
+    m[, attr(m, "assign") != 0L, drop = FALSE]
+}
 
-    ## The Formula package supports the "|" operator. First, transform
-    ## the standard S3 formula provided into a Formula object via
-    ## as.Formula().
+.npiv_newdata <- function(info, newdata, na.action) {
+    absent <- setdiff(all.vars(info$terms), names(newdata))
+    if (length(absent))
+        stop("Missing structural variable(s) in newdata: ", paste(absent, collapse = ", "))
+    mf <- model.frame(info$terms, newdata, na.action = na.action,
+                      xlev = info$levels)
+    .npiv_columns(model.matrix(info$terms, mf, contrasts.arg = info$contrasts))
+}
 
-    mff <- mf[["formula"]] <- as.Formula(mf[["formula"]])
-    mf1 <- model.frame(mf, data=data, subset=subset, na.action=na.action)
-
-    ## Next, we use the enhanced capabilities of a Formula object to
-    ## grab the appropriate variables from the formula (i.e., Y, X,
-    ## and W). Here we exploit rhs=1 (grabs X to the right of ~ and
-    ## left of |) and rhs=2 (grabs W to the right of |).
-
-    Y <- model.response(mf1)
-    X <- model.matrix(mff,mf1,rhs=1)[,-1,drop=FALSE]
-    W <- model.matrix(mff,mf1,rhs=2)[,-1,drop=FALSE]
-
-    if(!is.null(newdata)) {
-      ## Here we used the enhanced capabilities of a Formula object to
-      ## strip off the evaluation data for X
-      mff <- mf[["formula"]] <- formula(mf[["formula"]],lhs=0,rhs=1)
-      mf.eval <- model.frame(mf, data=newdata, na.action=na.action)
-      X.eval <- model.matrix(formula(mff,lhs=0,rhs=1),mf.eval,rhs=1)[,-1,drop=FALSE]
-    } else {
-      X.eval <- NULL
-    }
-
-    est <- npiv.default(Y=Y,
-                        X=X,
-                        W=W,
-                        X.eval=X.eval,
-                        ...)
-
-    ## Add the formula & original call to the returned list
-
+npiv.formula <- function(formula, data=NULL, newdata=NULL, subset=NULL,
+                         na.action="na.omit", call, ...) {
+    m <- .npiv_frame(formula, data, substitute(subset), na.action)
+    xe <- if (!is.null(newdata)) .npiv_newdata(m$info, newdata, na.action)
+    est <- npiv.default(Y = m$Y, X = m$X, W = m$W, X.eval = xe, ...)
     est$call <- match.call()
+    est$call[[1L]] <- quote(npiv)
     est$formula <- formula
-
-    return(est)
+    est$prediction <- m$info
+    est
 }
 
 fitted.npiv <- function(object, ...){
@@ -138,69 +141,56 @@ residuals.npiv <- function(object, ...) {
 }
 
 predict.npiv <- function(object, newdata, ...) {
-  if(missing(newdata)) {
-     return(fitted(object))
-  } else {
-      foo <- npiv.default(Y=object$Y,
-                          X=object$X,
-                          W=object$W,
-                          X.eval=newdata,
-                          alpha=object$alpha,
-                          basis=object$basis,
-                          boot.num=object$boot.num,
-                          check.is.fullrank=object$check.is.fullrank,
-                          deriv.index=object$deriv.index,
-                          deriv.order=object$deriv.order,
-                          grid.num=object$grid.num,
-                          J.x.degree=object$J.x.degree,
-                          K.w.degree=object$K.w.degree,
-                          J.x.segments=object$J.x.segments,
-                          K.w.segments=object$K.w.segments,
-                          K.w.smooth=object$K.w.smooth,
-                          knots=object$knots,
-                          progress=object$progress,
-                          ucb.h=FALSE,
-                          ucb.deriv=FALSE,
-                          W.max=object$W.max,
-                          W.min=object$W.min,
-                          X.min=object$X.min,
-                          X.max=object$X.max,
-                          ...)
-     return(fitted(foo))
-  }
+    if (missing(newdata) || is.null(newdata)) return(fitted(object))
+    if (is.data.frame(newdata) && !is.null(object$formula)) {
+        info <- object$prediction
+        if (is.null(info)) {
+            # Older objects have no saved prediction terms.
+            info <- list(terms = terms(as.Formula(object$formula), lhs = 0, rhs = 1))
+            if (any(!vapply(as.list(attr(info$terms, "variables"))[-1], is.name, TRUE)))
+                stop("Refit this model to predict with transformed variables")
+        }
+        newdata <- .npiv_newdata(info, newdata, na.pass)
+        if (!identical(colnames(newdata), colnames(object$X)))
+            stop("Structural model columns differ from the fitted model")
+    }
+    x <- as.matrix(newdata)
+    if (!is.numeric(x) || ncol(x) != NCOL(object$X))
+        stop("Supply one numeric column per fitted structural predictor")
+    ok <- complete.cases(x)
+    ans <- matrix(NA_real_, nrow(x), 1L)
+    if (!any(ok)) return(ans)
+    P <- .spline_matrix(object$X, object$J.x.degree, object$J.x.segments,
+                        object$knots[1L], object$basis[1L], object$X.min,
+                        object$X.max, x[ok, , drop = FALSE])
+    ans[ok, ] <- P %*% object$beta
+    ans
 }
 
-print.npiv <- function(x, digits=NULL, ...){
-  cat("\nNonparametric IV Model:\n",
-      "\nIV Regression data: ", x$nobs, " training points,",
-      ifelse(x$trainiseval, "", paste(" and ", x$nevalobs,
-                                      " evaluation points,", sep="")),
-      " in ",x$ndim," endogenous variable(s)\n",sep="")
-
-  cat("\n\n")
-  if(!missing(...))
-    print(...,digits=digits)
-  invisible(x)
+print.npiv <- function(x, ...) {
+    cat("Nonparametric IV model\n",
+        "Training observations: ", x$nobs, "\n",
+        "Structural predictors: ", x$ndim, "\n", sep = "")
+    if (!x$trainiseval) cat(sprintf("Evaluation points: %d\n", x$nevalobs))
+    invisible(x)
 }
 
-summary.npiv <- function(object, ...){
-  cat("Call:\n")
-  print(object$call)
-  cat("\nNonparametric IV Model:\n",
-      "\nIV Regression Data: ", object$nobs, " training points,",
-      ifelse(object$trainiseval, "", paste(" and ", object$nevalobs,
-                                      " evaluation points,", sep="")),
-      " in ",object$ndim," endogenous variable(s)\n",sep="")
+.npiv_call <- function(call) {
+    width <- max(20L, getOption("width") - 2L)
+    cat("Call\n", paste(strwrap(paste(deparse(call), collapse = " "),
+                              width = width, exdent = 2L), collapse = "\n"),
+        "\n\n", sep = "")
+}
 
-  cat("\nB-spline degree for instruments:             ", object$K.w.degree,sep="")
-  cat("\nB-spline segments for instruments:           ", object$K.w.segments, "\n",sep="")
-
-  cat("\nB-spline degree for endogenous predictors:   ", object$J.x.degree,sep="")
-  cat("\nB-spline segments for endogenous predictors: ", object$J.x.segments, "\n",sep="")
-
-  cat(paste("\nEstimation time: ", formatC(object$ptm[1],digits=1,format="f"), " seconds",sep=""))
-
-  cat("\n\n")
+summary.npiv <- function(object, ...) {
+    .npiv_call(object$call)
+    print(object)
+    cat("\nB-spline basis\n")
+    print(rbind(Structural = c(Degree = object$J.x.degree,
+                                Segments = object$J.x.segments),
+                Instrument = c(object$K.w.degree, object$K.w.segments)))
+    cat(sprintf("\nEstimation time: %.1f seconds\n", object$ptm[1]))
+    invisible(NULL)
 }
 
 ## End of S3 definitions, "workhorse" functions follow
@@ -262,373 +252,71 @@ npivEst <- function(Y,
         if(!is.fullrank(W)) stop("W is not of full column rank")
     }
 
-    ## Per Chen, Christensen and Kankanala (2024), notation-wise, Psi
-    ## is the bases matrix for X, B for W. Note that I append .x to
-    ## Psi and .w to B for clarity. Per Chen, Christensen and
-    ## Kankanala (2024), notation-wise, Psi is of dimension J and B of
-    ## dimension K. For clarity I adopt K.w.degree/.segments
-    ## (corresponding to B hence "K") and J.x.degree/.segments
-    ## (corresponding to Psi hence "J"). Note K >= J is necessary
-    ## (number of columns of B.w must be greater than Psi.x, i.e.,
-    ## there must be at least as many "instruments" as "endogenous"
-    ## predictors).
-    
-    check1 <- check2 <- FALSE
-    if(identical(X, W)){
-      # Regression case; check if J is provided
-      if(is.null(J.x.segments)){
-        check2 <- TRUE
-      }
-    }else{
-      # IV case; check if J or K are not provided
-      if(is.null(K.w.segments) || is.null(J.x.segments)){
-        check1 <- TRUE
-      }
-    }
-
-    if(check1 || check2) {
-      ## Save a flag for data driven
-      data.driven <- TRUE
-      ## Check for regression and update splines accordingly
-      if(identical(X, W)) {
+    regression <- identical(X, W)
+    data.driven <- is.null(J.x.segments) || (!regression && is.null(K.w.segments))
+    if (regression) {
         K.w.degree <- J.x.degree
         K.w.smooth <- 0
-      }
-      test1 <- npiv_choose_J(Y,
-                             X,
-                             W,
-                             X.grid=X.grid,
-                             J.x.degree=J.x.degree,
-                             K.w.degree=K.w.degree,
-                             K.w.smooth=K.w.smooth,
-                             knots=knots,
-                             basis=basis,
-                             X.min=X.min,
-                             X.max=X.max,
-                             W.min=W.min,
-                             W.max=W.max,
-                             grid.num=grid.num,
-                             boot.num=boot.num,
-                             check.is.fullrank=check.is.fullrank,
-                             progress=progress)
-      K.w.segments <- test1$K.w.seg
-      J.x.segments <- test1$J.x.seg
-      J.x.segments.set <- test1$J.x.segments.set
-      K.w.segments.set <- test1$K.w.segments.set
-    } else {
-      data.driven <- FALSE
-      if(identical(X, W)) {
-        K.w.degree <- J.x.degree
         K.w.segments <- J.x.segments
-        K.w.smooth <- 0
-      }
-      
     }
-
-    if(K.w.degree+K.w.segments < J.x.degree+J.x.segments) stop("K.w.degree+K.w.segments must be >= J.x.degree+J.x.segments")
-
-    ## We allow for degree 0 (constant functions), and also allow for
-    ## additive and generalized polynomial bases (when these are used
-    ## we append a vector of ones, i.e., a "constant" term)
-
-    ## Generate basis functions for W
-
-    if(K.w.degree==0) {
-        B.w <- matrix(1,NROW(W),1)
-    } else {
-        B.w <- prodspline(x=W,
-                           K=cbind(rep(K.w.degree,NCOL(W)),rep(K.w.segments,NCOL(W))),
-                           knots=knots,
-                           basis=basis,
-                           x.min=W.min,
-                           x.max=W.max)
-
-        if(basis!="tensor") B.w <- cbind(1,B.w)
+    engine <- .sieve(Y, X, W, J.x.degree, K.w.degree, knots, basis,
+                     X.min, X.max, W.min, W.max)
+    if (data.driven) {
+        sel <- .choose(Y, X, W, X.grid, J.x.degree, K.w.degree, K.w.smooth,
+                       knots, basis, X.min, X.max, W.min, W.max, grid.num,
+                       boot.num, check.is.fullrank, progress, engine, reuse = ucb.h || ucb.deriv)
+        J.x.segments <- sel$J.x.seg
+        K.w.segments <- sel$K.w.seg
     }
+    if (K.w.degree + K.w.segments < J.x.degree + J.x.segments)
+        stop("K.w.degree+K.w.segments must be >= J.x.degree+J.x.segments")
 
-    ## Generate basis functions for X and its derivative function, and
-    ## if passed evaluation data for X, basis functions for those as
-    ## well
-
-    if(J.x.degree==0) {
-        Psi.x.eval <- Psi.x <- matrix(1,NROW(X),1)
-        Psi.x.deriv.eval <- Psi.x.deriv <- matrix(0,NROW(X),1)
-    } else {
-        Psi.x.eval <- Psi.x <- prodspline(x=X,
-                                           K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                           knots=knots,
-                                           basis=basis,
-                                           x.min=X.min,
-                                           x.max=X.max)
-
-        Psi.x.deriv.eval <- Psi.x.deriv <- prodspline(x=X,
-                                                       K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                                       knots=knots,
-                                                       basis=basis,
-                                                       deriv.index=deriv.index,
-                                                       deriv=deriv.order,
-                                                       x.min=X.min,
-                                                       x.max=X.max)
-        if(!is.null(X.eval)) {
-            Psi.x.eval <- prodspline(x=X,
-                                      xeval=X.eval,
-                                      K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                      knots=knots,
-                                      basis=basis,
-                                      x.min=X.min,
-                                      x.max=X.max)
-
-           Psi.x.deriv.eval <- prodspline(x=X,
-                                           xeval=X.eval,
-                                           K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                           knots=knots,
-                                           basis=basis,
-                                           deriv.index=deriv.index,
-                                           deriv=deriv.order,
-                                           x.min=X.min,
-                                           x.max=X.max)
-        }
-        if(basis!="tensor") {
-          Psi.x <- cbind(1,Psi.x)
-          Psi.x.eval <- cbind(1,Psi.x.eval)
-          Psi.x.deriv <- cbind(0,Psi.x.deriv)
-          Psi.x.deriv.eval <- cbind(0,Psi.x.deriv.eval)
-        }
+    js <- J.x.segments
+    ks <- K.w.segments
+    adjustment <- 0
+    if (data.driven && (ucb.h || ucb.deriv)) {
+        js <- sel$J.x.segments.set
+        if (length(js) > 2L)
+            js <- js[js <= max(J.x.segments, js[length(js) - 2L])]
+        ks <- sel$K.w.segments.set[seq_along(js)]
+        adjustment <- max(0, log(log(sel$J.tilde))) * sel$theta.star
     }
+    engine$keep(js, ks)
+    fit <- engine$fit(J.x.segments, K.w.segments)
+    beta <- fit$beta
+    level <- function(j, a) {
+        if (is.null(X.eval)) a$P else engine$structural(j, X.eval)
+    }
+    slope <- function(j) engine$structural(j, X.eval, deriv.index, deriv.order)
+    P <- level(J.x.segments, fit)
+    D <- slope(J.x.segments)
+    h <- P %*% beta
+    h.deriv <- D %*% beta
+    asy.se <- sqrt(abs(.variance(P, fit)))
+    asy.se.deriv <- sqrt(abs(.variance(D, fit)))
 
-    ## Generate the NPIV coefficient vector using generalized
-    ## inverse (for robustness when bases are large) and call this
-    ## "beta". We first compute an object that is reused twice to
-    ## avoid unnecessary computation (Psi.xTB.wB.wTB.w.invB.w, defined
-    ## in Equation (3)). Note that we use Psi.x and B.x naming
-    ## conventions for clarity, and the "T" and "inv" notation
-    ## connotes "Transpose" and "Inverse", respectively. Intermediate
-    ## results that are reused in some form are stored temporarily.
-
-    Psi.xTB.wB.wTB.w.invB.w <- t(Psi.x)%*%B.w%*%ginv(t(B.w)%*%B.w)%*%t(B.w)
-    tmp <- ginv(Psi.xTB.wB.wTB.w.invB.w%*%Psi.x)%*%Psi.xTB.wB.wTB.w.invB.w
-    beta <- tmp%*%Y
-
-    ## Some ideas for potential computational efficiency.
-    ## Note we can also compute beta via lm.fit
-    ## beta <- coef(lm.fit(fitted(lm.fit(B.w,Psi.x)),Y))
-
-    ## To render as matrix equivalent to the above wrap in as.matrix
-    ## and as.numeric
-    ## b2sls <- as.matrix(as.numeric(coef(lm.fit(fitted(lm.fit(B.w,Psi.x)),Y))))
-
-    ## We can get the covariance matrix via a call to lm() (the -1
-    ## removes as added intercept which we don't want)
-    ## vcov(lm(Y~fitted(lm.fit(B.w,Psi.x))-1))
-    ## The question I need to answer is whether this renders the code
-    ## more efficient or can be leveraged to get the correct standard
-    ## errors, perhaps with some coaxing needed...
-
-    ## Compute the IV function and its derivative, denoted h and
-    ## h.deriv, respectively, computed on the evaluation data, if
-    ## provided, otherwise Psi.x.eval is simply Psi.x by default.
-
-    h <- Psi.x.eval%*%beta
-    h.deriv <- Psi.x.deriv.eval%*%beta
-
-    ## Compute asymptotic standard errors for the IV estimator and its
-    ## derivatives
-
-    U.hat <- Y-Psi.x%*%beta
-    D.inv.rho.D.inv <- t(t(tmp) * as.numeric(U.hat))%*%(t(tmp) * as.numeric(U.hat))
-    
-    ## NB When X==W and computing asy.se and asy.se.deriv, we can get
-    ## entries that are extremely small (essentially zero it appears)
-    ## that can have a negative sign (e.g., -2.2e-18) which then throw
-    ## an error with sqrt() which gets propagated to, say, quantile
-    ## which throws an error (NaN gives rise to NA which halts
-    ## quantile() unless na.rm=TRUE is set). This does not appear to
-    ## occur otherwise (when X!=W) so this ought to be completely
-    ## benign (removing abs() when X==W has not produced errors I am
-    ## aware of)
-
-    asy.se <- sqrt(abs(rowSums((Psi.x.eval%*%D.inv.rho.D.inv)*Psi.x.eval)))
-    asy.se.deriv <- sqrt(abs(rowSums((Psi.x.deriv.eval%*%D.inv.rho.D.inv)*Psi.x.deriv.eval)))
-
-    ## Uniform confidence bands, if desired
-
-    if(ucb.h || ucb.deriv){
-
-      ## Check if sieve dimension is provided or data-driven
-
-      if(data.driven) {
-
-        ## Chen, Christensen, Kankanala (2024) UCB construction
-
-        ## In what follows we loop over J.x.segments.boot
-
-        if(length(J.x.segments.set) > 2){
-          J.x.segments.boot <- J.x.segments.set[which(J.x.segments.set <= max(J.x.segments, max(J.x.segments.set[1:(length(J.x.segments.set)-2)])))]
-        } else {
-          J.x.segments.boot <- J.x.segments.set
-        }
-
-        if(ucb.h) Z.sup.boot <- matrix(NA,boot.num,length(J.x.segments.boot))
-        if(ucb.deriv) Z.sup.boot.deriv <- matrix(NA,boot.num,length(J.x.segments.boot))
-
-        for(ii in 1:length(J.x.segments.boot)) {
-
-          J.x.segments <- J.x.segments.set[ii]
-          K.w.segments <- K.w.segments.set[ii]
-
-          ## Generate basis functions for W for J
-
-          if(K.w.degree==0) {
-            B.w.J <- matrix(1,NROW(W),1)
-          } else {
-            B.w.J <- prodspline(x=W,
-                                 K=cbind(rep(K.w.degree,NCOL(W)),rep(K.w.segments,NCOL(W))),
-                                 knots=knots,
-                                 basis=basis,
-                                 x.min=W.min,
-                                 x.max=W.max)
-            if(basis!="tensor") {
-              B.w.J <- cbind(1,B.w.J)
-            }
+    if (ucb.h || ucb.deriv) {
+      models <- lapply(seq_along(js), function(i) {
+          j <- js[i]
+          a <- engine$fit(j, ks[i])
+          out <- list(map = a$map, res = a$res)
+          if (data.driven) out$saved <- sel$saved[[i]]
+          if (ucb.h) {
+              out$level <- if (j == J.x.segments) P else level(j, a)
+              out$se <- NZD(if (j == J.x.segments) asy.se else
+                            sqrt(abs(.variance(out$level, a))))
           }
-
-          ## Generate basis functions for X for J
-
-          if(J.x.degree==0) {
-            Psi.x.eval <- Psi.x <- matrix(1,NROW(X),1)
-            if(ucb.deriv) Psi.x.deriv.eval <- Psi.x.deriv <- matrix(0,NROW(X),1)
-          } else {
-            Psi.x.J.eval <- Psi.x.J <- prodspline(x=X,
-                                                   K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                                   knots=knots,
-                                                   basis=basis,
-                                                   x.min=X.min,
-                                                   x.max=X.max)
-            if(ucb.deriv) Psi.x.J.deriv.eval <- Psi.x.J.deriv <- prodspline(x=X,
-                                                                             K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                                                             knots=knots,
-                                                                             basis=basis,
-                                                                             deriv.index=deriv.index,
-                                                                             deriv=deriv.order,
-                                                                             x.min=X.min,
-                                                                             x.max=X.max)
-            if(!is.null(X.eval)) {
-              Psi.x.J.eval <- prodspline(x=X,
-                                          xeval=X.eval,
-                                          K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                          knots=knots,
-                                          basis=basis,
-                                          x.min=X.min,
-                                          x.max=X.max)
-              if(ucb.deriv) Psi.x.J.deriv.eval <- prodspline(x=X,
-                                                              xeval=X.eval,
-                                                              K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                                              knots=knots,
-                                                              basis=basis,
-                                                              deriv.index=deriv.index,
-                                                              deriv=deriv.order,
-                                                              x.min=X.min,
-                                                              x.max=X.max)
-            }
-
-            if(basis!="tensor") {
-              Psi.x.J <- cbind(1,Psi.x.J)
-              Psi.x.J.eval <- cbind(1,Psi.x.J.eval)
-              if(ucb.deriv) Psi.x.J.deriv <- cbind(0,Psi.x.J.deriv)
-              if(ucb.deriv) Psi.x.J.deriv.eval <- cbind(0,Psi.x.J.deriv.eval)
-            }
-
+          if (ucb.deriv) {
+              out$slope <- if (j == J.x.segments) D else slope(j)
+              out$dse <- NZD(if (j == J.x.segments) asy.se.deriv else
+                             sqrt(abs(.variance(out$slope, a))))
           }
-
-          ## Code re-use/storage where possible... generate all objects
-          ## needed to compute the t-stat vector
-
-          B.w.J.TB.w.J.inv <- ginv(t(B.w.J)%*%B.w.J)
-
-          Psi.xJTB.wB.wTB.w.invB.w <- t(Psi.x.J)%*%B.w.J%*%B.w.J.TB.w.J.inv%*%t(B.w.J)
-          tmp.J <- ginv(Psi.xJTB.wB.wTB.w.invB.w%*%Psi.x.J)%*%Psi.xJTB.wB.wTB.w.invB.w
-          beta.J <- tmp.J%*%Y
-
-          U.J <- Y-Psi.x.J%*%beta.J
-          hhat.J <- Psi.x.J.eval%*%beta.J
-
-          ## Compute asymptotic variances (see NB above for inclusion
-          ## of abs() when X==W)
-          
-          D.J.inv.rho.D.J.inv <- t(t(tmp.J) * as.numeric(U.J))%*%(t(tmp.J) * as.numeric(U.J))
-          if(ucb.h) asy.se.J <- sqrt(abs(rowSums((Psi.x.J.eval%*%D.J.inv.rho.D.J.inv)*Psi.x.J.eval)))
-          if(ucb.deriv) asy.se.J.deriv <- sqrt(abs(rowSums((Psi.x.J.deriv.eval%*%D.J.inv.rho.D.J.inv)*Psi.x.J.deriv.eval)))
-
-          ## Bootstrap the sup t-stat, store in matrix Z.sup.boot and Z.sup.boot.deriv
-
-          pbb <- progress_bar$new(format = "  bootstrapping sup t-stat [:bar] :percent eta: :eta",
-                                  clear = TRUE,
-                                  width = 60,
-                                  total = boot.num)
-
-          ## Set seed to ensure same bootstrap draws across J
-
-          with_preserve_seed({
-
-            for(b in 1:boot.num) {
-
-              if(progress) pbb$tick()
-              boot.draws <- rnorm(length(Y))
-
-              if(ucb.h) Z.sup.boot[b,ii] <- max(abs((Psi.x.J.eval%*%(tmp.J%*%(U.J*boot.draws)))  / NZD(asy.se.J)))
-              if(ucb.deriv) Z.sup.boot.deriv[b,ii] <- max(abs((Psi.x.J.deriv.eval%*%(tmp.J%*%(U.J*boot.draws)))  / NZD(asy.se.J.deriv)))
-
-            }
-          })
-        }
-
-        ## Compute maximum over J set for each bootstrap draw,
-        ## then quantiles, then critical values
-
-        if(ucb.h){
-          Z.boot <- apply(Z.sup.boot, 1, max)
-          z.star <- quantile(Z.boot, 1 - alpha, type = 5, names = FALSE)
-          cv <- z.star + max(0, log(log(test1$J.tilde)))*test1$theta.star
-        }
-        if(ucb.deriv){
-          Z.boot.deriv <- apply(Z.sup.boot.deriv, 1, max)
-          z.star.deriv <- quantile(Z.boot.deriv, 1 - alpha, type = 5, names = FALSE)
-          cv.deriv <- z.star.deriv + max(0, log(log(test1$J.tilde)))*test1$theta.star
-        }
-
-        ## Recover data-determined dimension (overwritten during bootstrap loop)
-
-        J.x.segments <- test1$J.x.seg
-        K.w.segments <- test1$K.w.seg
-
-      } else {
-
-        ## Chen and Christensen (2018) UCB construction
-
-        if(ucb.h) Z.sup.boot <- numeric()
-        if(ucb.deriv) Z.sup.boot.deriv <- numeric()
-
-        ## Bootstrap the sup t-stat, store in matrix Z.sup.boot and Z.sup.boot.deriv
-
-        pbbb <- progress_bar$new(format = "  bootstrapping ucb [:bar] :percent eta: :eta",
-                                clear = TRUE,
-                                width = 60,
-                                total = boot.num)
-
-        for(b in 1:boot.num) {
-
-          if(progress) pbbb$tick()
-          boot.draws <- rnorm(length(Y))
-
-          if(ucb.h) Z.sup.boot[b] <- max(abs((Psi.x.eval%*%tmp%*%(U.hat*boot.draws))  / NZD(asy.se)))
-          if(ucb.deriv) Z.sup.boot.deriv[b] <- max(abs((Psi.x.deriv.eval%*%tmp%*%(U.hat*boot.draws))  / NZD(asy.se.deriv)))
-
-        }
-
-        if(ucb.h) cv <- quantile(Z.sup.boot, 1 - alpha, type = 5, names = FALSE)
-        if(ucb.deriv) cv.deriv <- quantile(Z.sup.boot.deriv, 1 - alpha, type = 5, names = FALSE)
-
-      }
+          out
+      })
+      z <- .band_stats(models, length(Y), boot.num, data.driven, progress)
+      critical <- function(x) quantile(x, 1 - alpha, type = 5, names = FALSE) + adjustment
+      if (ucb.h) cv <- critical(z[, 1L])
+      if (ucb.deriv) cv.deriv <- critical(z[, 2L])
 
       ## Compute UCBs
 
@@ -673,7 +361,7 @@ npivEst <- function(Y,
                 nevalobs=if(!is.null(X.eval)){NROW(X.eval)}else{NULL},
                 nobs=NROW(X),
                 ndim=NCOL(X),
-                residuals=Y-Psi.x%*%beta,
+                residuals=fit$res,
                 trainiseval=if(!is.null(X.eval)){FALSE}else{TRUE},
                 Y=Y,
                 X=X,
@@ -706,7 +394,7 @@ npivJ <- function(Y,
                   boot.num=99,
                   alpha=0.5,
                   check.is.fullrank=FALSE,
-                  progress=TRUE) {
+                  progress=TRUE, engine, reuse) {
 
     ## Match variable arguments to ensure they are valid
 
@@ -742,212 +430,23 @@ npivJ <- function(Y,
 
     ## See function npiv() in R code npiv.R for descriptions...
 
-    ## Generate set of J1 J2 combinations given input
-    ## J.x.segments.set. expand.grid() creates all possible
-    ## combinations, then we select those with J2 > J1 (remove
-    ## symmetric computations and those with J2=J1)
+    count <- length(J.x.segments.set)
+    if (count < 2L) stop("At least two feasible sieve dimensions are needed")
+    pairs <- t(utils::combn(seq_len(count), 2L))
+    engine$keep(J.x.segments.set, K.w.segments.set)
+    models <- lapply(seq_len(count), function(i) {
+        j <- J.x.segments.set[i]
+        a <- engine$fit(j, K.w.segments.set[i], selection = TRUE)
+        a$grid <- engine$structural(j, X.grid)
+        a$h <- a$grid %*% a$beta
+        a$var <- .variance(a$grid, a)
+        a
+    })
+    stat <- .selection_stats(models, pairs, length(Y), boot.num, progress, reuse)
+    theta.star <- quantile(stat$boot, 1 - alpha, type = 5, names = FALSE)
+    rejected <- pairs[stat$observed > 1.1 * theta.star, 1L]
+    J.seg <- J.x.segments.set[min(setdiff(seq_len(count), rejected))]
 
-    J1.J2.x <- expand.grid(J.x.segments.set,J.x.segments.set)
-    J1.J2.x <- subset(J1.J2.x,J1.J2.x[,2]>J1.J2.x[,1])
-
-    J1.J2.w <- apply(J1.J2.x, c(1,2), function(u) K.w.segments.set[which(J.x.segments.set == u)])
-
-    ## In what follows we loop over _rows_ of J1.J2 (makes for easy
-    ##  parallelization if needed)
-
-    Z.sup <- numeric()
-    Z.sup.boot <- matrix(NA,boot.num,NROW(J1.J2.x))
-
-    pb <- progress_bar$new(format = "  complexity determination [:bar] :percent eta: :eta",
-                           clear = TRUE,
-                           width= 60,
-                           total = NROW(J1.J2.x))
-
-    for(ii in 1:NROW(J1.J2.x)) {
-
-        if(progress) pb$tick()
-
-        J.x.J1.segments <- J1.J2.x[ii,1]
-        J.x.J2.segments <- J1.J2.x[ii,2]
-
-        K.w.J1.segments <- J1.J2.w[ii,1]
-        K.w.J2.segments <- J1.J2.w[ii,2]
-
-        ## Segments are set deterministically during search so makes
-        ## sense to ensure degrees are set appropriately
-
-        if(K.w.degree < J.x.degree) stop("K.w.degree must be >= J.x.degree")
-
-        if(K.w.degree==0) {
-            B.w.J1 <- B.w.J2 <- matrix(1,NROW(W),1)
-        } else {
-            B.w.J1 <- prodspline(x=W,
-                                  K=cbind(rep(K.w.degree,NCOL(W)),rep(K.w.J1.segments,NCOL(W))),
-                                  knots=knots,
-                                  basis=basis,
-                                  x.min=W.min,
-                                  x.max=W.max)
-
-            B.w.J2 <- prodspline(x=W,
-                                  K=cbind(rep(K.w.degree,NCOL(W)),rep(K.w.J2.segments,NCOL(W))),
-                                  knots=knots,
-                                  basis=basis,
-                                  x.min=W.min,
-                                  x.max=W.max)
-
-            if(basis!="tensor") {
-                B.w.J1 <- cbind(1,B.w.J1)
-                B.w.J2 <- cbind(1,B.w.J2)
-            }
-        }
-
-        ## Generate basis functions for X for J1 and J2
-
-        if(J.x.degree==0) {
-            Psi.x.J1.eval <- Psi.x.J1 <- matrix(1,NROW(X),1)
-            Psi.x.J2.eval <- Psi.x.J2 <- matrix(1,NROW(X),1)
-        } else {
-            Psi.x.J1.eval <- Psi.x.J1 <- prodspline(x=X,
-                                                     K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.J1.segments,NCOL(X))),
-                                                     knots=knots,
-                                                     basis=basis,
-                                                     x.min=X.min,
-                                                     x.max=X.max)
-            Psi.x.J2.eval <- Psi.x.J2 <- prodspline(x=X,
-                                                     K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.J2.segments,NCOL(X))),
-                                                     knots=knots,
-                                                     basis=basis,
-                                                     x.min=X.min,
-                                                     x.max=X.max)
-
-            if(!is.null(X.grid)) {
-                Psi.x.J1.eval <- prodspline(x=X,
-                                             xeval=X.grid,
-                                             K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.J1.segments,NCOL(X))),
-                                             knots=knots,
-                                             basis=basis,
-                                             x.min=X.min,
-                                             x.max=X.max)
-                Psi.x.J2.eval <- prodspline(x=X,
-                                             xeval=X.grid,
-                                             K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.J2.segments,NCOL(X))),
-                                             knots=knots,
-                                             basis=basis,
-                                             x.min=X.min,
-                                             x.max=X.max)
-
-            }
-
-            if(basis!="tensor") {
-                Psi.x.J1 <- cbind(1,Psi.x.J1)
-                Psi.x.J2 <- cbind(1,Psi.x.J2)
-                Psi.x.J1.eval <- cbind(1,Psi.x.J1.eval)
-                Psi.x.J2.eval <- cbind(1,Psi.x.J2.eval)
-            }
-
-        }
-
-        ## Code re-use/storage where possible... generate all objects
-        ## needed to compute the t-stat vector
-
-        B.w.J1.TB.w.J1.inv <- ginv(t(B.w.J1)%*%B.w.J1)
-        B.w.J2.TB.w.J2.inv <- ginv(t(B.w.J2)%*%B.w.J2)
-
-        Psi.xJ1TB.wB.wTB.w.invB.w <- t(Psi.x.J1)%*%B.w.J1%*%B.w.J1.TB.w.J1.inv%*%t(B.w.J1)
-        tmp.J1 <- ginv(Psi.xJ1TB.wB.wTB.w.invB.w%*%Psi.x.J1)%*%Psi.xJ1TB.wB.wTB.w.invB.w
-        beta.J1 <- tmp.J1%*%Y
-
-        U.J1 <- Y-Psi.x.J1%*%beta.J1
-        hhat.J1 <- Psi.x.J1.eval%*%beta.J1
-
-        Psi.xJ2TB.wB.wTB.w.invB.w <- t(Psi.x.J2)%*%B.w.J2%*%B.w.J2.TB.w.J2.inv%*%t(B.w.J2)
-        tmp.J2 <- ginv(Psi.xJ2TB.wB.wTB.w.invB.w%*%Psi.x.J2)%*%Psi.xJ2TB.wB.wTB.w.invB.w
-        beta.J2 <- tmp.J2%*%Y
-
-        U.J2 <- Y-Psi.x.J2%*%beta.J2
-        hhat.J2 <- Psi.x.J2.eval%*%beta.J2
-
-        ## Compute asymptotic variances and covariances
-
-        D.J1.inv.rho.D.J1.inv <- t(t(tmp.J1) * as.numeric(U.J1))%*%(t(tmp.J1) * as.numeric(U.J1))
-        asy.var.J1 <- rowSums((Psi.x.J1.eval%*%D.J1.inv.rho.D.J1.inv)*Psi.x.J1.eval)
-
-        D.J2.inv.rho.D.J2.inv <- t(t(tmp.J2) * as.numeric(U.J2))%*%(t(tmp.J2) * as.numeric(U.J2))
-        asy.var.J2 <- rowSums((Psi.x.J2.eval%*%D.J2.inv.rho.D.J2.inv)*Psi.x.J2.eval)
-
-        ## Compute the covariance
-
-        asy.cov.J1.J2 <- rowSums((Psi.x.J1.eval%*%t(t(tmp.J1) * as.numeric(U.J1))%*%(t(tmp.J2) * as.numeric(U.J2)))*Psi.x.J2.eval)
-
-        ## Compute the denominator of the t-stat
-
-        asy.se <- sqrt(asy.var.J1+asy.var.J2-2*asy.cov.J1.J2)
-
-        ## The t-stat vector - we take the sup (max) of this to determine
-        ## the optimal value of J (segments/knots of the Psi.x basis)
-
-        Z.sup[ii] <- max(abs((hhat.J1-hhat.J2)/NZD(asy.se)))
-
-        ## Bootstrap the sup t-stat, store in matrix Z.sup.boot, 1
-        ## column per J1/J2 combination
-
-        pbb <- progress_bar$new(format = "  bootstrapping sup t-stat [:bar] :percent eta: :eta",
-                               clear = TRUE,
-                               width= 60,
-                               total = boot.num)
-
-        ## Set seed to ensure same bootstrap draws across rows of J1.J2
-
-        with_preserve_seed({
-
-          for(b in 1:boot.num) {
-            if(progress) pbb$tick()
-            boot.draws <- rnorm(length(Y))
-            
-            Z.sup.boot[b,ii] <- max(abs((Psi.x.J1.eval%*%(tmp.J1%*%(U.J1*boot.draws)) - Psi.x.J2.eval%*%(tmp.J2%*%(U.J2*boot.draws))) / NZD(asy.se)))
-            
-          }
-
-        })
-
-    }
-
-    ## Compute maximum over J set for each bootstrap draw (should
-    ## produce a boot.num x 1 vector)
-
-    Z.boot <- apply(Z.sup.boot, 1, max)
-
-    theta.star <- quantile(Z.boot, 1 - alpha, type = 5, names = FALSE)
-
-    ## Compute Lepski choice
-
-    num.J <- length(J.x.segments.set)
-
-    test.mat <- matrix(NA, nrow = num.J, ncol = num.J)
-
-    for(ii in 1:nrow(J1.J2.x)){
-      row.index = which(J.x.segments.set == J1.J2.x[ii, 1])
-      col.index = which(J.x.segments.set == J1.J2.x[ii, 2])
-      test.mat[row.index, col.index] <- (Z.sup[ii] <= 1.1 * theta.star)
-    }
-
-    test.vec <- array(NA, dim = num.J)
-
-    for(ii in 1:(num.J - 1)){
-      test.vec[ii] <- prod(test.mat[ii, (ii + 1):num.J])
-    }
-
-    ## Convert segments to dimension
-
-    if(all(test.vec == 0 | is.na(test.vec))){
-      J.seg <- max(J.x.segments.set)
-    } else {
-      if(any(test.vec == 1)){
-        J.seg <- J.x.segments.set[min(which(test.vec == 1))]
-      }else{
-        J.seg <- min(J.x.segments.set)
-      }
-    }
     J.hat <- dimbs(basis = basis, degree = rep(J.x.degree,NCOL(X)), segments = rep(J.seg,NCOL(X)))
 
     ## Compute truncated value (second-largest element of
@@ -970,7 +469,7 @@ npivJ <- function(Y,
                 J.hat.n=J.hat.n,
                 J.x.seg=J.x.seg,
                 K.w.seg=K.w.seg,
-                theta.star=theta.star))
+                theta.star=theta.star, saved=stat$saved))
 
 }
 
@@ -992,7 +491,7 @@ npiv_Jhat_max <- function(X,
                           W.min=NULL,
                           W.max=NULL,
                           check.is.fullrank=FALSE,
-                          progress=TRUE) {
+                          progress=TRUE, engine) {
 
   ## Match variable arguments to ensure they are valid
 
@@ -1022,102 +521,38 @@ npiv_Jhat_max <- function(X,
   J.x.segments.set <- (2^(0:L.max))
   K.w.segments.set <- (2^(0:L.max+K.w.smooth))
 
-  ## In what follows we loop over _rows_  (makes for easy
-  ##  parallelization if needed)
-
-  test.val <- array(NA, dim = L.max)
-
-  pbg <- progress_bar$new(format = "  grid determination [:bar] :percent eta: :eta",
-                         clear = TRUE,
-                         width= 60,
-                         total = L.max)
-
-  for(ii in 1:L.max) {
-
-    if(progress) pbg$tick()
-
-    if((ii <= 2) || ((ii > 2) & (test.val[ii-2] <= 10*sqrt(NROW(X))))){
-
-      J.x.segments <- J.x.segments.set[ii]
-      K.w.segments <- K.w.segments.set[ii]
-
-      ## Generate basis functions for W for J
-
-      if(K.w.degree < J.x.degree) stop("K.w.degree must be >= J.x.degree")
-
-      ## Estimate measure of ill-posedness if IV model; if regression set to constant by default
-
-      if(identical(X, W)){
-
-        s.hat.J <- max(1, (0.1 * log(NROW(X)))^4)
-
-      } else {
-
-        ## Generate basis functions for W for J
-
-        if(K.w.degree==0) {
-          B.w.J <- matrix(1,NROW(W),1)
-        } else {
-          B.w.J <- prodspline(x=W,
-                               K=cbind(rep(K.w.degree,NCOL(W)),rep(K.w.segments,NCOL(W))),
-                               knots=knots,
-                               basis=basis,
-                               x.min=W.min,
-                               x.max=W.max)
-
-          if(basis!="tensor") {
-            B.w.J <- cbind(1,B.w.J)
-          }
-        }
-
-        ## Generate basis functions for X for J
-
-        if(J.x.degree==0) {
-          Psi.x.J <- matrix(1,NROW(X),1)
-        } else {
-          Psi.x.J <- prodspline(x=X,
-                                 K=cbind(rep(J.x.degree,NCOL(X)),rep(J.x.segments,NCOL(X))),
-                                 knots=knots,
-                                 basis=basis,
-                                 x.min=X.min,
-                                 x.max=X.max)
-
-          if(basis!="tensor") {
-            Psi.x.J <- cbind(1,Psi.x.J)
-          }
-        }
-
-        ## Compute \hat{s}_J
-
-        s.hat.J <- min(svd(sqrtm2(ginv(t(Psi.x.J)%*%Psi.x.J))%*%(t(Psi.x.J)%*%B.w.J)%*%sqrtm2(ginv(t(B.w.J)%*%B.w.J)))$d)
-
+  if (K.w.degree < J.x.degree) stop("K.w.degree must be >= J.x.degree")
+  # Only the first upward crossing determines the candidate set. Once
+  # found, larger trial bases cannot affect the result. Two consecutive
+  # exceedances also freeze the original search when it starts above cutoff.
+  limit <- 10 * sqrt(NROW(X))
+  floor.term <- (0.1 * log(NROW(X)))^4
+  L.hat.max <- L.max
+  above <- logical(L.max)
+  for (ii in seq_len(L.max)) {
+      # Preserve the original two-step guard if the first trial already
+      # exceeds the cutoff but the second does not.
+      if (ii > 2L && above[ii - 2L]) {
+          above[ii] <- above[ii - 1L]
+          next
       }
-
-      ## Compute test value
-
-      J.x.dim <- dimbs(basis = basis, degree = rep(J.x.degree,NCOL(X)), segments = rep(J.x.segments,NCOL(X)))
-
-      test.val[ii] <- J.x.dim*sqrt(log(J.x.dim))*max((0.1*log(NROW(X)))^4,1/s.hat.J)
-
-    } else {
-
-      test.val[ii] <- test.val[ii - 1]
-
-    }
-
+      j <- J.x.segments.set[ii]
+      dim <- dimbs(basis, rep(J.x.degree, NCOL(X)), rep(j, NCOL(X)))
+      scale <- dim * sqrt(log(dim))
+      if (identical(X, W)) {
+          exceeds <- scale * max(floor.term, 1 / max(1, floor.term)) > limit
+      } else if (scale * floor.term > limit) {
+          exceeds <- TRUE
+      } else {
+          a <- engine$design(j, K.w.segments.set[ii])
+          exceeds <- scale * max(floor.term, 1 / .strength(a$P, a$B)) > limit
+      }
+      if (ii > 1L && exceeds) {
+          if (!above[ii - 1L]) L.hat.max <- ii - 1L
+          break
+      }
+      above[ii] <- exceeds
   }
-
-  ## Find appropriate value
-
-  L.hat.max <- which((test.val[-length(test.val)] <= 10*sqrt(NROW(X))) & (10*sqrt(NROW(X)) < test.val[-1]))[1]
-
-  ## Return largest feasible grid in case empty
-
-  if(is.na(L.hat.max)){
-    L.hat.max <- L.max
-  }
-
-  ## Return values now for use in npiv_J
 
   J.x.segments.set <- J.x.segments.set[1:L.hat.max]
   K.w.segments.set <- K.w.segments.set[1:L.hat.max]
@@ -1142,7 +577,35 @@ npiv_Jhat_max <- function(X,
 ## append .x and .w where needed for clarity (described further
 ## below).
 
-npiv_choose_J <- function(Y,
+npiv_choose_J <- function(...) UseMethod("npiv_choose_J")
+
+npiv_choose_J.formula <- function(formula, data = NULL, subset = NULL,
+                                  na.action = "na.omit", ...) {
+    m <- .npiv_frame(formula, data, substitute(subset), na.action)
+    npiv_choose_J.default(m$Y, m$X, m$W, ...)
+}
+
+print.npiv_selection <- function(x, ...) {
+    cat(sprintf("Selected sieve dimension (J): %d\n", x$J.tilde))
+    cat(sprintf("Structural segments: %d\n", x$J.x.seg))
+    cat(sprintf("Instrument segments: %d\n", x$K.w.seg))
+    invisible(x)
+}
+
+summary.npiv_selection <- function(object, ...) {
+    structure(object, class = "summary.npiv_selection")
+}
+
+print.summary.npiv_selection <- function(x, ...) {
+    print.npiv_selection(x)
+    cat("Lepski choice:", x$J.hat,
+        "\nTruncation limit:", x$J.hat.n,
+        "\nLargest candidate:", x$J.hat.max,
+        "\nCritical value:", format(x$theta.star), "\n")
+    invisible(x)
+}
+
+npiv_choose_J.default <- function(Y,
                           X,
                           W,
                           X.grid=NULL,
@@ -1158,9 +621,21 @@ npiv_choose_J <- function(Y,
                           grid.num=50,
                           boot.num=99,
                           check.is.fullrank=FALSE,
-                          progress=TRUE) {
+                          progress=TRUE, ...) {
+  if (...length()) stop("Unused arguments in npiv_choose_J()")
 
-  ## Compute \hat{J}_max and data-determined grid of J values for X and W
+  basis <- match.arg(basis)
+  knots <- match.arg(knots)
+  engine <- .sieve(Y, X, W, J.x.degree, K.w.degree, knots, basis,
+                   X.min, X.max, W.min, W.max)
+  .choose(Y, X, W, X.grid, J.x.degree, K.w.degree, K.w.smooth, knots,
+          basis, X.min, X.max, W.min, W.max, grid.num, boot.num,
+          check.is.fullrank, progress, engine)
+}
+
+.choose <- function(Y, X, W, X.grid, J.x.degree, K.w.degree, K.w.smooth,
+                    knots, basis, X.min, X.max, W.min, W.max, grid.num,
+                    boot.num, check.is.fullrank, progress, engine, reuse = FALSE) {
 
   tmp1 <- npiv_Jhat_max(X,
                         W,
@@ -1174,7 +649,7 @@ npiv_choose_J <- function(Y,
                         W.min=W.min,
                         W.max=W.max,
                         check.is.fullrank=check.is.fullrank,
-                        progress=progress)
+                        progress=progress, engine=engine)
 
   ## Compute data-driven choice via bootstrap
 
@@ -1196,12 +671,12 @@ npiv_choose_J <- function(Y,
                 boot.num=boot.num,
                 alpha=tmp1$alpha.hat,
                 check.is.fullrank=check.is.fullrank,
-                progress=progress)
+                progress=progress, engine=engine, reuse=reuse)
 
   ## Return a list with various objects that might be of interest to
   ## the user
 
-  return(list(J.hat.max=tmp1$J.hat.max,
+  ans <- structure(list(J.hat.max=tmp1$J.hat.max,
               J.hat.n=tmp2$J.hat.n,
               J.hat=tmp2$J.hat,
               J.tilde=tmp2$J.tilde,
@@ -1209,7 +684,9 @@ npiv_choose_J <- function(Y,
               K.w.seg=tmp2$K.w.seg,
               J.x.segments.set=tmp1$J.x.segments.set,
               K.w.segments.set=tmp1$K.w.segments.set,
-              theta.star=tmp2$theta.star))
+              theta.star=tmp2$theta.star), class = "npiv_selection")
+  if (reuse) ans$saved <- tmp2$saved
+  ans
 
 }
 

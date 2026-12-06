@@ -7,130 +7,107 @@
    http://www.gnu.org/software/gsl/ version 1.14.*, distributed under
    the terms of the GPL, version 2 or later. */
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <math.h>
-#include "gsl_bspline.h"
 #include <R.h>
+#include <Rinternals.h>
+#include <limits.h>
+#include <string.h>
+#include "gsl_bspline.h"
 
-/* Code to replicate bs() in splines package. Note that feeding in
-   x_min and x_max is necessary if you want to replicate predict.bs()
-   - use x_min/x_max for your training data and let x be the
-   evaluation data. 
+typedef struct {
+    int n, degree, breaks;
+    const double *x, *knots;
+    const int *order;
+    double lo, hi, *out;
+    size_t row_stride, col_stride;
+    gsl_bspline_workspace *w;
+    gsl_bspline_deriv_workspace *dw;
+} basis_job;
 
-   knots_int is an integer (0=uniform knots, 1=quantile knots) and
-   quantile_vector a vector of knots.*/
-
-int gsl_bspline(double *x,
-                int *n,
-                int *degree,
-                int *nbreak,
-                double *x_min,
-                double *x_max,
-                double *quantile_vector,
-                int *knots_int,
-                double *Bx)
+static void release_basis(void *data)
 {
+    basis_job *a = data;
+    if (a->dw) gsl_bspline_deriv_free(a->dw);
+    if (a->w) gsl_bspline_free(a->w);
+}
 
-  int k = *degree + 1; /* k in gsl */
-  int ncoeffs;
-  int i, j;
-
-  gsl_bspline_workspace *bw = gsl_bspline_alloc(k, *nbreak);
-  ncoeffs = (int)gsl_bspline_ncoeffs(bw);  /* *nbreak+k-2 */
-  gsl_vector *B = gsl_vector_alloc(ncoeffs);
-  gsl_vector *quantile_vec = gsl_vector_alloc(*nbreak);
-
-  /* 7/12/10 added support for quantile knots */
-
-  if(*knots_int == 0) {
-    gsl_bspline_knots_uniform(*x_min, *x_max, bw);
-  } else {
-    for(i = 0; i < *nbreak; i++) gsl_vector_set(quantile_vec, i, quantile_vector[i]);
-    gsl_bspline_knots(quantile_vec, bw);
-  }
-
-  for (i = 0; i < *n; ++i)
-    {
-
-      /* compute B_j(xi) for all j */
-      gsl_bspline_eval(x[i], B, bw);
-      
-      /* fill in row i of Bx */
-      for (j = 0; j < ncoeffs; ++j)
-        {
-          double Bj = gsl_vector_get(B, j);
-          Bx[i*ncoeffs+j] = Bj; /* Bx:*n-by-(*nbreak+*degree-1) */
-        }
+static SEXP fill_basis(void *data)
+{
+    basis_job *a = data;
+    size_t k = (size_t)a->degree + 1;
+    a->w = gsl_bspline_alloc(k, a->breaks);
+    if (a->knots) {
+        gsl_vector knots = {(size_t)a->breaks, 1, (double *)a->knots, NULL, 0};
+        gsl_bspline_knots(&knots, a->w);
+    } else {
+        gsl_bspline_knots_uniform(a->lo, a->hi, a->w);
     }
-  
-  gsl_bspline_free(bw);
-  gsl_vector_free(B);
-  gsl_vector_free(quantile_vec);
+    /* Only k consecutive basis functions can be nonzero at a site. */
+    memset(a->out, 0, (size_t)a->n * a->w->n * sizeof(double));
+    for (int i = 0; i < a->n; ++i) {
+        if ((i & 16383) == 0) R_CheckUserInterrupt();
+        size_t first, last;
+        int d = a->order ? a->order[i] : 0;
+        if (d < 0 || !R_FINITE(a->x[i])) error("Invalid spline input");
+        if (d > a->degree) continue;
+        int status;
+        if (d) {
+            if (!a->dw) a->dw = gsl_bspline_deriv_alloc(k);
+            status = gsl_bspline_deriv_eval_nonzero(a->x[i], d, a->dw->dB,
+                                                   &first, &last, a->w, a->dw);
+        } else {
+            status = gsl_bspline_eval_nonzero(a->x[i], a->w->B,
+                                             &first, &last, a->w);
+        }
+        if (status) error("Spline evaluation failed at row %d", i + 1);
+        for (size_t j = first; j <= last; ++j)
+            a->out[i * a->row_stride + j * a->col_stride] =
+                d ? gsl_matrix_get(a->dw->dB, j - first, d)
+                  : gsl_vector_get(a->w->B, j - first);
+    }
+    return R_NilValue;
+}
 
-  return(0);
-
-} /* main() */
-
-/* Provide missing functionality derivative bs() function in package
-   splines */
-
-int gsl_bspline_deriv(double *x,
-                      int *n,
-                      int *degree,
-                      int *nbreak,
-                      int *order,
-											int *order_max, 
-                      double *x_min,
-                      double *x_max,
-                      double *quantile_vector,
-                      int *knots_int,
-                      double *Bx)
+/* Fill the final R matrix directly in column-major order. */
+SEXP npiv_basis(SEXP x, SEXP degree, SEXP breaks, SEXP order,
+                SEXP lo, SEXP hi, SEXP knots)
 {
+    int d = asInteger(degree), b = asInteger(breaks);
+    if (!isReal(x) || !isReal(knots) || !isInteger(order) ||
+        XLENGTH(x) > INT_MAX || XLENGTH(order) != XLENGTH(x) ||
+        d < 1 || b < 2 || d > INT_MAX - b ||
+        (XLENGTH(knots) && XLENGTH(knots) != b))
+        error("Invalid spline dimensions");
+    int n = length(x);
+    double lower = asReal(lo), upper = asReal(hi);
+    if (!R_FINITE(lower) || !R_FINITE(upper) || lower >= upper)
+        error("Spline bounds must be finite and increasing");
+    const double *v = XLENGTH(knots) ? REAL(knots) : NULL;
+    if (v) for (int i = 0; i < b; ++i)
+        if (!R_FINITE(v[i]) || (i && v[i] < v[i-1]))
+            error("Spline knots must be finite and nondecreasing");
+    SEXP ans = PROTECT(allocMatrix(REALSXP, n, b + d - 1));
+    basis_job a = {n, d, b, REAL(x), v, INTEGER(order), lower, upper,
+                   REAL(ans), 1, (size_t)n, NULL, NULL};
+    R_ExecWithCleanup(fill_basis, &a, release_basis, &a);
+    UNPROTECT(1);
+    return ans;
+}
 
-  int k = *degree + 1; /* k in gsl */
-  int ncoeffs;
-  size_t i, j;
+/* Preserve the registered .C entry points and their row-major buffers. */
+void gsl_bspline(double *x, int *n, int *d, int *b, double *lo, double *hi,
+                 double *knots, int *custom, double *out)
+{
+    basis_job a = {*n, *d, *b, x, *custom ? knots : NULL, NULL, *lo, *hi,
+                   out, (size_t)*b + *d - 1, 1, NULL, NULL};
+    R_ExecWithCleanup(fill_basis, &a, release_basis, &a);
+}
 
-  gsl_bspline_workspace *bw = gsl_bspline_alloc(k, *nbreak);
-  ncoeffs = (int)gsl_bspline_ncoeffs(bw);
-  gsl_vector *dBorder = gsl_vector_alloc(ncoeffs);
-  gsl_bspline_deriv_workspace *derivWS = gsl_bspline_deriv_alloc(k);
-	gsl_matrix *dB = gsl_matrix_alloc(ncoeffs, *order_max+1);
-
-	gsl_vector *quantile_vec = gsl_vector_alloc(*nbreak);
-
-	/* 7/12/10 added support for quantile knots */
-
-	if(*knots_int == 0) {
-			gsl_bspline_knots_uniform(*x_min, *x_max, bw);
-	} else {
-			for(i = 0; i < *nbreak; i++) gsl_vector_set(quantile_vec, i, quantile_vector[i]);
-			gsl_bspline_knots(quantile_vec, bw);
-	}
-
-	for (i = 0; i < *n; ++i)
-	{
-
-			/* compute B_j(xi) for all j */
-			gsl_bspline_deriv_eval(x[i], order[i], dB, bw, derivWS);
-
-			/* fill in row i of Bx */
-			gsl_matrix_get_col(dBorder, dB, order[i]);
-
-			for (j = 0; j < ncoeffs; ++j)
-			{
-					double Bj = gsl_vector_get(dBorder, j);
-					Bx[i*ncoeffs+j] = Bj;
-			}
-	}
-
-	gsl_bspline_free(bw);
-	gsl_vector_free(dBorder);
-	gsl_matrix_free(dB);
-	/*  gsl_vector_free(quantile_vec);*/
-	gsl_bspline_deriv_free(derivWS);
-
-	return(0);
-
-} /* main() */
+void gsl_bspline_deriv(double *x, int *n, int *d, int *b, int *order,
+                       int *max_order, double *lo, double *hi, double *knots,
+                       int *custom, double *out)
+{
+    (void)max_order;
+    basis_job a = {*n, *d, *b, x, *custom ? knots : NULL, order, *lo, *hi,
+                   out, (size_t)*b + *d - 1, 1, NULL, NULL};
+    R_ExecWithCleanup(fill_basis, &a, release_basis, &a);
+}

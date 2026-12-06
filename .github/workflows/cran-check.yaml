@@ -1,0 +1,71 @@
+name: Check CRAN source archive
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: devel
+      - name: Build once from the requested revision
+        run: |
+          R CMD build .
+          sha256sum npiv_*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source
+          path: npiv_*.tar.gz
+          if-no-files-found: error
+
+  check:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            r: devel
+            flags: ''
+          - os: windows-latest
+            r: release
+            flags: --no-manual
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: source
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+      - name: Install manual build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends texlive-latex-extra texlive-fonts-recommended texinfo
+      - name: Install package dependencies
+        shell: Rscript {0}
+        run: |
+          deps <- c("progress", "MASS", "Formula", "withr")
+          install.packages(setdiff(deps, rownames(installed.packages())), repos = "https://cloud.r-project.org")
+          stopifnot(all(vapply(deps, requireNamespace, logical(1), quietly = TRUE)))
+      - name: Check the shared source archive
+        shell: bash
+        run: |
+          sha256sum npiv_*.tar.gz
+          R CMD check --as-cran ${{ matrix.flags }} npiv_*.tar.gz
+          grep '^Status:' npiv.Rcheck/00check.log
+          ! grep -E '^Status: .*WARNING' npiv.Rcheck/00check.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-${{ matrix.os }}
+          path: |
+            npiv.Rcheck/*.log
+            npiv.Rcheck/*.out
+            npiv.Rcheck/tests/*.Rout*
