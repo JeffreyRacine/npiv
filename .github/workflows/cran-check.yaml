@@ -13,6 +13,12 @@ jobs:
       - uses: r-lib/actions/setup-r@v2
         with:
           r-version: devel
+      - name: Install package dependencies
+        shell: Rscript {0}
+        run: |
+          deps <- c("progress", "MASS", "Formula", "withr")
+          install.packages(setdiff(deps, rownames(installed.packages())), repos = "https://cloud.r-project.org")
+          stopifnot(all(vapply(deps, requireNamespace, logical(1), quietly = TRUE)))
       - name: Build once from the requested revision
         run: |
           R CMD build .
@@ -34,6 +40,9 @@ jobs:
             flags: ''
           - os: windows-latest
             r: release
+            flags: --no-manual
+          - os: windows-latest
+            r: devel
             flags: --no-manual
     runs-on: ${{ matrix.os }}
     steps:
@@ -58,13 +67,14 @@ jobs:
         shell: bash
         run: |
           sha256sum npiv_*.tar.gz
+          unset NOT_CRAN _R_CHECK_SYSTEM_CLOCK_
           R CMD check --as-cran ${{ matrix.flags }} npiv_*.tar.gz
           grep '^Status:' npiv.Rcheck/00check.log
-          ! grep -E '^Status: .*WARNING' npiv.Rcheck/00check.log
+          if grep -E '^Status: .*WARNING' npiv.Rcheck/00check.log; then exit 1; fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: logs-${{ matrix.os }}
+          name: logs-${{ matrix.os }}-${{ matrix.r }}
           path: |
             npiv.Rcheck/*.log
             npiv.Rcheck/*.out
