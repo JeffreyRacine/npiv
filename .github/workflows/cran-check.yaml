@@ -1,10 +1,18 @@
 name: Check CRAN source archive
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Optional run ID to recheck its exact source archive
+        required: false
+        type: string
 permissions:
   contents: read
+  actions: read
 
 jobs:
   source:
+    if: inputs.source_run == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -31,6 +39,8 @@ jobs:
 
   check:
     needs: source
+    if: >-
+      !cancelled() && (needs.source.result == 'success' || inputs.source_run != '')
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +59,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: source
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.source_run || github.run_id }}
       - uses: r-lib/actions/setup-r@v2
         with:
           r-version: ${{ matrix.r }}
@@ -57,11 +69,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends texlive-latex-extra texlive-fonts-recommended texlive-plain-generic lmodern texinfo ghostscript qpdf devscripts
+          sudo apt-get install -y --no-install-recommends texlive-latex-extra texlive-fonts-recommended texlive-plain-generic lmodern texinfo ghostscript qpdf devscripts tidy texlive-fonts-extra libcurl4-openssl-dev
+          kpsewhich inconsolata.sty
       - name: Install package dependencies
         shell: Rscript {0}
         run: |
           deps <- c("progress", "MASS", "Formula", "withr")
+          if (.Platform$OS.type != "windows") deps <- c(deps, "V8")
+          options(timeout = 300)
           install.packages(setdiff(deps, rownames(installed.packages())), repos = "https://cloud.r-project.org", Ncpus = 2L)
           stopifnot(all(vapply(deps, requireNamespace, logical(1), quietly = TRUE)))
       - name: Check the shared source archive
