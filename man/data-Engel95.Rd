@@ -27,7 +27,7 @@ Blundell, R., X. Chen and D. Kristensen (2007). \dQuote{Semi-Nonparametric IV Es
   
 Chen, X. and T. Christensen (2018). \dQuote{Optimal Sup-norm Rates and Uniform Inference on Nonlinear Functionals of Nonparametric IV Regression.} \emph{Quantitative Economics}, \strong{9}(1), 39-85. \doi{10.3982/QE722}
     
-Chen, X., T. Christensen and S. Kankanala (2024). \dQuote{Adaptive Estimation and Uniform Confidence Bands for Nonparametric Structural Functions and Elasticities.} \emph{Review of Economic Studies}, \strong{forthcoming}. \doi{10.1093/restud/rdae025}
+Chen, X., T. Christensen and S. Kankanala (2025). \dQuote{Adaptive Estimation and Uniform Confidence Bands for Nonparametric Structural Functions and Elasticities.} \emph{Review of Economic Studies}, \strong{92}(1), 162--196. \doi{10.1093/restud/rdae025}
 
 }
 

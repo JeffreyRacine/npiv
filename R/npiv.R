@@ -197,7 +197,7 @@ summary.npiv <- function(object, ...) {
 
 ## Nonparametric IV estimation and UCB construction.  If sieve
 ## dimension is not provided by the user, it is determined using the
-## method of Chen, Christensen and Kankanala (2024, CCK) and UCBs are
+## method of Chen, Christensen and Kankanala (2025, CCK) and UCBs are
 ## constructed as in CCK. If sieve dimension is provided, then UCBs
 ## are constructed using the method of Chen and Christensen (2018).
 ## We follow the notation of CCK and append .x and .w where needed for
@@ -372,7 +372,7 @@ npivEst <- function(Y,
 
 ## Function for determining optimal spline complexity for the
 ## nonparametric IV estimation of Chen, Christensen and Kankanala
-## (2024). Notation-wise, I try to follow their notation closely, and
+## (2025). Notation-wise, I try to follow their notation closely, and
 ## append .x and .w where needed for clarity (described further
 ## below).
 
@@ -475,7 +475,7 @@ npivJ <- function(Y,
 
 ## Function for determining upper limit of grid of J values for the
 ## nonparametric IV estimation of Chen, Christensen and Kankanala
-## (2024). Notation-wise, I try to follow their notation closely, and
+## (2025). Notation-wise, I try to follow their notation closely, and
 ## append .x and .w where needed for clarity (described further
 ## below).
 
@@ -573,7 +573,7 @@ npiv_Jhat_max <- function(X,
 
 ## Function for determining optimal spline complexity for the
 ## nonparametric IV estimation of Chen, Christensen and Kankanala
-## (2024). Notation-wise, I try to follow their notation closely, and
+## (2025). Notation-wise, I try to follow their notation closely, and
 ## append .x and .w where needed for clarity (described further
 ## below).
 

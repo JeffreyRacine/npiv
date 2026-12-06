@@ -63,7 +63,7 @@ To nonparametrically regress `Y` on `X` using `W` as an instrument, use
 `npiv(Y ~ X | W)` or `npiv(Y, X, W)`. By default, `npiv` uses a
 data-driven choice of sieve dimension based on the method of [Chen,
 Christensen, and Kankanala
-(2024)](https://doi.org/10.1093/restud/rdae025). We include
+(2025)](https://doi.org/10.1093/restud/rdae025). We include
 `X.eval = logexp.eval` since we want to plot over a smaller region than
 the support of log expenditure.
 
@@ -74,7 +74,7 @@ food_engel <- npiv(food, logexp, logwages, X.eval = logexp.eval)
 We plot the estimated function and 95% uniform confidence bands using
 the command `plot`. By default, the confidence bands are generated using
 the method of [Chen, Christensen, and Kankanala
-(2024)](https://doi.org/10.1093/restud/rdae025). We include
+(2025)](https://doi.org/10.1093/restud/rdae025). We include
 `showdata = TRUE` to overlay the data points.
 
 ``` r
